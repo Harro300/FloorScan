@@ -83,7 +83,6 @@
         lastMissing = [];
         lastFileCount = 0;
         activeIndex = null;
-        cropDrag = null;
         var review = $('scanReviewCard');
         if (review) review.style.display = 'none';
         clearPreview();
@@ -165,7 +164,8 @@
 
     function clearPreview() {
         focusSeq++;
-        cropDrag = null;
+        endCropDrag();
+        if (lastPreview) lastPreview.forEach(clearWheelZoom);
         var preview = $('scanPdfPreview');
         var host = $('scanPdfPreviewHost');
         if (host) host.innerHTML = '';
@@ -237,37 +237,28 @@
         return { left: view.left, top: view.top, worldW: view.worldW, worldH: view.worldH };
     }
 
-    function sameView(a, b) {
-        return !!(a && b &&
-            a.left === b.left && a.top === b.top &&
-            a.worldW === b.worldW && a.worldH === b.worldH);
-    }
-
     function clearWheelZoom(item) {
         if (!item) return;
         if (item.wheelTimer) {
             clearTimeout(item.wheelTimer);
             item.wheelTimer = null;
         }
-        item.wheelAnchor = null;
-        item.wheelFrac = null;
         item.pendingView = null;
+        if (item.zoomRenderTask) {
+            item.zoomRenderTask.cancel();
+            item.zoomRenderTask = null;
+        }
     }
 
     function restoreOverview(item) {
         if (!item) return;
         clearWheelZoom(item);
-        if (item.zoomRenderTask && typeof item.zoomRenderTask.cancel === 'function') {
-            try { item.zoomRenderTask.cancel(); } catch (e) { /* ignore */ }
-            item.zoomRenderTask = null;
-        }
         if (item.cropped && item.overviewCanvas) {
             item.canvas = item.overviewCanvas;
             if (item.zoomEl) {
                 item.zoomEl.innerHTML = '';
                 item.zoomEl.appendChild(item.overviewCanvas);
             }
-            if (item.overlayEl) item.viewportEl.appendChild(item.overlayEl);
             item.cropped = false;
             item.focusView = null;
         }
@@ -275,13 +266,10 @@
     }
 
     function computeFocusView(item, bbox, vw, vh) {
-        var bh = Math.max(8, bbox.h || 0);
-        var worldH = bh / 0.18;
-        var worldW = worldH * (vw / Math.max(vh, 1));
-        if (item && item.pageHeight) worldH = Math.min(worldH, item.pageHeight);
-        if (item && item.pageWidth) worldW = Math.min(worldW, Math.max(item.pageWidth, worldH * vw / Math.max(vh, 1)));
-        worldW = Math.max(worldW, 24);
-        worldH = Math.max(worldH, 24);
+        var aspect = vw / vh;
+        var worldH = Math.max(24, Math.min(bbox.h, bbox.w) / 0.1,
+            bbox.h / 0.4, bbox.w / (aspect * 0.4));
+        var worldW = worldH * aspect;
 
         var cx = bbox.x + bbox.w / 2;
         var cy = bbox.y + bbox.h / 2;
@@ -294,10 +282,20 @@
     }
 
     function measureZoomViewport(item) {
-        var host = $('scanPdfPreviewHost');
         var vp = item && item.viewportEl;
-        var vw = Math.round((host && host.clientWidth) || (vp && vp.clientWidth) || 0);
-        var vh = Math.max(240, Math.round(window.innerHeight * 0.55));
+        var vw = vp ? vp.clientWidth : 0;
+        var host = $('scanPdfPreviewHost');
+        var vh = 0;
+        if (host && vp && host.clientHeight) {
+            var styles = getComputedStyle(host);
+            var pad = (parseFloat(styles.paddingTop) || 0) + (parseFloat(styles.paddingBottom) || 0);
+            var gap = parseFloat(styles.rowGap || styles.gap) || 0;
+            var count = host.querySelectorAll('.scan-pdf-preview-item').length || 1;
+            var name = vp.parentElement.querySelector('.scan-pdf-preview-name');
+            vh = Math.floor((host.clientHeight - pad - gap * Math.max(0, count - 1)) / count
+                - (name ? name.offsetHeight + gap : 0));
+        }
+        if (vh < 180) vh = Math.max(240, Math.round(window.innerHeight * 0.55));
         return { vw: vw, vh: vh };
     }
 
@@ -325,7 +323,7 @@
     function clientToPdf(item, clientX, clientY) {
         var canvas = item && item.canvas;
         if (!canvas) return null;
-        var rect = canvas.getBoundingClientRect();
+        var rect = (item.cropped ? item.viewportEl : canvas).getBoundingClientRect();
         if (!rect.width || !rect.height) return null;
         if (item.cropped && item.focusView) {
             return {
@@ -340,33 +338,9 @@
         };
     }
 
-    function visiblePdfView(item) {
-        if (item.cropped && item.focusView) return copyView(item.focusView);
-        var canvas = item.canvas;
-        var vp = item.viewportEl;
-        if (!canvas || !vp) return pageFitView(item);
-        var cRect = canvas.getBoundingClientRect();
-        var vRect = vp.getBoundingClientRect();
-        if (!cRect.width || !cRect.height) return pageFitView(item);
-        var left = Math.max(cRect.left, vRect.left);
-        var top = Math.max(cRect.top, vRect.top);
-        var right = Math.min(cRect.right, vRect.right);
-        var bottom = Math.min(cRect.bottom, vRect.bottom);
-        if (right <= left || bottom <= top) return pageFitView(item);
-        var tl = clientToPdf(item, left, top);
-        var br = clientToPdf(item, right, bottom);
-        if (!tl || !br) return pageFitView(item);
-        return {
-            left: tl.x,
-            top: tl.y,
-            worldW: Math.max(1, br.x - tl.x),
-            worldH: Math.max(1, br.y - tl.y)
-        };
-    }
-
     function wheelFactor(e) {
         var notches;
-        if (e.deltaMode === 1) notches = e.deltaY;
+        if (e.deltaMode === 1) notches = e.deltaY / 3;
         else if (e.deltaMode === 2) notches = e.deltaY * 3;
         else notches = e.deltaY / 100;
         var factor = Math.pow(1.15, -notches);
@@ -378,29 +352,21 @@
         var factor = wheelFactor(e);
         if (!item.cropped && !item.pendingView && factor <= 1) return;
 
-        var current = item.pendingView || visiblePdfView(item);
-        if (!current || !current.worldW || !current.worldH) return;
-
-        if (!item.wheelAnchor) {
-            item.wheelAnchor = clientToPdf(item, e.clientX, e.clientY);
-            if (!item.wheelAnchor) return;
-            var vRect = item.viewportEl.getBoundingClientRect();
-            item.wheelFrac = {
-                x: (e.clientX - vRect.left) / Math.max(vRect.width, 1),
-                y: (e.clientY - vRect.top) / Math.max(vRect.height, 1)
-            };
-        }
-        var anchor = item.wheelAnchor;
-        var fx = item.wheelFrac ? item.wheelFrac.x : 0.5;
-        var fy = item.wheelFrac ? item.wheelFrac.y : 0.5;
-        if (!isFinite(fx)) fx = 0.5;
-        if (!isFinite(fy)) fy = 0.5;
-
         var size = measureZoomViewport(item);
-        var aspect = Math.max(size.vw, 1) / Math.max(size.vh, 1);
-        var newH = current.worldH / factor;
+        if (!size.vw || !e.deltaY) return;
+        var rect = item.viewportEl.getBoundingClientRect();
+        var fx = (e.clientX - rect.left) / rect.width;
+        var fy = (e.clientY - rect.top) / size.vh;
+        var current = item.pendingView || item.focusView;
+        var anchor = current ? {
+            x: current.left + fx * current.worldW,
+            y: current.top + fy * current.worldH
+        } : clientToPdf(item, e.clientX, e.clientY);
+        if (!anchor) return;
+        var aspect = size.vw / size.vh;
         var fit = pageFitView(item);
-        if (newH >= fit.worldH - 0.5) {
+        var newH = (current || fit).worldH / factor;
+        if (newH >= fit.worldH - 0.01 && factor < 1) {
             restoreOverview(item);
             redrawHighlights(item);
             requestAnimationFrame(syncActiveOverlay);
@@ -408,33 +374,35 @@
         }
         newH = Math.max(24, newH);
 
-        item.pendingView = {
+        scheduleZoomRender(item, {
             left: anchor.x - fx * newH * aspect,
             top: anchor.y - fy * newH,
             worldW: newH * aspect,
             worldH: newH
-        };
-        scheduleZoomRender(item);
+        });
     }
 
-    function scheduleZoomRender(item) {
-        if (item.wheelTimer) clearTimeout(item.wheelTimer);
-        item.wheelTimer = setTimeout(function () {
+    function scheduleZoomRender(item, view) {
+        clearWheelZoom(item);
+        var token = focusSeq;
+        item.pendingView = view;
+        // Reproject the last sharp bitmap immediately. The frame uses the same camera.
+        if (item.cropped) {
+            var base = item.renderedView;
+            var vp = item.viewportEl;
+            var x = (base.left - view.left) * vp.clientWidth / view.worldW;
+            var y = (base.top - view.top) * vp.clientHeight / view.worldH;
+            item.zoomEl.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' +
+                base.worldW / view.worldW + ',' + base.worldH / view.worldH + ')';
+            item.focusView = view;
+            syncOverlay(item);
+        }
+        item.wheelTimer = setTimeout(async function () {
             item.wheelTimer = null;
-            var view = copyView(item.pendingView);
-            if (!view) return;
-            var token = ++focusSeq;
-            paintZoomedView(item, view, token).then(function (ok) {
-                if (token !== focusSeq) return;
-                if (item.pendingView && !sameView(item.pendingView, view)) {
-                    scheduleZoomRender(item);
-                    return;
-                }
-                item.pendingView = null;
-                item.wheelAnchor = null;
-                item.wheelFrac = null;
-                if (ok) syncActiveOverlay();
-            });
+            if (token !== focusSeq || item.pendingView !== view) return;
+            await paintZoomedView(item, view, token, true);
+            if (item.pendingView === view) item.pendingView = null;
+            syncOverlay(item);
         }, 120);
     }
 
@@ -444,12 +412,37 @@
         item.viewportEl.addEventListener('wheel', function (e) {
             e.preventDefault();
             e.stopPropagation();
-            if (cropDrag || document.body.classList.contains('is-cropping')) return;
+            if (cropDrag || item.pan || item.loading) return;
             applyWheelZoom(item, e);
         }, { passive: false });
+        var vp = item.viewportEl;
+        vp.addEventListener('pointerdown', function (e) {
+            if (!item.cropped || item.loading || cropDrag || e.button !== 0 || !e.isPrimary) return;
+            e.preventDefault();
+            vp.setPointerCapture(e.pointerId);
+            item.pan = { id: e.pointerId, x: e.clientX, y: e.clientY, view: item.focusView };
+            vp.classList.add('is-panning');
+        });
+        vp.addEventListener('pointermove', function (e) {
+            var pan = item.pan;
+            if (!pan || pan.id !== e.pointerId || !item.cropped) return;
+            var view = copyView(pan.view);
+            view.left -= (e.clientX - pan.x) * view.worldW / vp.clientWidth;
+            view.top -= (e.clientY - pan.y) * view.worldH / vp.clientHeight;
+            view.left = Math.max(-view.worldW * .8, Math.min(item.pageWidth - view.worldW * .2, view.left));
+            view.top = Math.max(-view.worldH * .8, Math.min(item.pageHeight - view.worldH * .2, view.top));
+            scheduleZoomRender(item, view);
+        });
+        vp.addEventListener('lostpointercapture', function () {
+            item.pan = null;
+            vp.classList.remove('is-panning');
+        });
     }
 
-    async function paintZoomedView(item, view, token) {
+    async function paintZoomedView(item, view, token, manual) {
+        function stale() {
+            return token !== focusSeq || (manual && item.pendingView !== view);
+        }
         if (!item || !view || !item.viewportEl) return false;
         var vp = item.viewportEl;
         var size = measureZoomViewport(item);
@@ -465,9 +458,9 @@
 
         try {
             var pdf = await getPdf(item.file);
-            if (token != null && token !== focusSeq) return false;
+            if (stale()) return false;
             var page = await pdf.getPage(item.page);
-            if (token != null && token !== focusSeq) return false;
+            if (stale()) return false;
 
             if (item.zoomRenderTask && typeof item.zoomRenderTask.cancel === 'function') {
                 try { item.zoomRenderTask.cancel(); } catch (e) { /* ignore */ }
@@ -491,8 +484,8 @@
             });
             item.zoomRenderTask = task;
             await task.promise;
-            item.zoomRenderTask = null;
-            if (token != null && token !== focusSeq) return false;
+            if (item.zoomRenderTask === task) item.zoomRenderTask = null;
+            if (stale()) return false;
 
             drawHighlights(canvas, pendingOnPage(item.fileName, item.page), scale, {
                 x: view.left,
@@ -503,19 +496,20 @@
             if (!item.overviewCanvas && item.canvas) item.overviewCanvas = item.canvas;
             item.canvas = canvas;
             item.cropped = true;
+            item.renderedView = view;
             item.focusView = copyView(view);
             if (item.zoomEl) {
                 item.zoomEl.style.transform = '';
                 item.zoomEl.innerHTML = '';
                 item.zoomEl.appendChild(canvas);
             }
-            if (item.overlayEl) item.viewportEl.appendChild(item.overlayEl);
             vp.style.height = Math.round(vh) + 'px';
             vp.classList.add('is-zoomed', 'is-cropped');
             item.zoomed = true;
             return true;
         } catch (err) {
-            item.zoomRenderTask = null;
+            if (item.zoomRenderTask === task) item.zoomRenderTask = null;
+            if (stale()) return false;
             if (err && (err.name === 'RenderingCancelledException' || /cancel/i.test(err.message || ''))) {
                 return false;
             }
@@ -540,10 +534,10 @@
         if (item.cropped && item.focusView) {
             var view = item.focusView;
             return {
-                left: (cRect.left - vRect.left) + ((box.x - view.left) / view.worldW) * cRect.width,
-                top: (cRect.top - vRect.top) + ((box.y - view.top) / view.worldH) * cRect.height,
-                w: (box.w / view.worldW) * cRect.width,
-                h: (box.h / view.worldH) * cRect.height
+                left: ((box.x - view.left) / view.worldW) * vRect.width,
+                top: ((box.y - view.top) / view.worldH) * vRect.height,
+                w: (box.w / view.worldW) * vRect.width,
+                h: (box.h / view.worldH) * vRect.height
             };
         }
         var s = item.previewScale / (item.extractScale || 1);
@@ -557,7 +551,7 @@
 
     function clientDeltaToPdf(item, dxClient, dyClient) {
         var canvas = item.canvas;
-        var rect = canvas.getBoundingClientRect();
+        var rect = (item.cropped ? item.viewportEl : canvas).getBoundingClientRect();
         if (!rect.width || !rect.height) return { x: 0, y: 0 };
         if (item.cropped && item.focusView) {
             return {
@@ -574,7 +568,7 @@
     }
 
     function clampCrop(box, item) {
-        var min = 8;
+        var min = 0.1;
         var pw = (item && item.pageWidth) || 10000;
         var ph = (item && item.pageHeight) || 10000;
         var x = box.x;
@@ -590,7 +584,7 @@
         return { x: x, y: y, w: w, h: h };
     }
 
-    function applyHandle(start, handle, dx, dy) {
+    function applyHandle(start, handle, dx, dy, item) {
         var x1 = start.x;
         var y1 = start.y;
         var x2 = start.x + start.w;
@@ -598,13 +592,12 @@
         if (handle === 'move') {
             return { x: start.x + dx, y: start.y + dy, w: start.w, h: start.h };
         }
-        if (handle.indexOf('w') >= 0) x1 += dx;
-        if (handle.indexOf('e') >= 0) x2 += dx;
-        if (handle.indexOf('n') >= 0) y1 += dy;
-        if (handle.indexOf('s') >= 0) y2 += dy;
-        var x = Math.min(x1, x2);
-        var y = Math.min(y1, y2);
-        return { x: x, y: y, w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
+        var min = clientDeltaToPdf(item, 26, 26);
+        if (handle.indexOf('w') >= 0) x1 = Math.max(0, Math.min(x2 - Math.min(start.w, min.x), x1 + dx));
+        if (handle.indexOf('e') >= 0) x2 = Math.min(item.pageWidth, Math.max(x1 + Math.min(start.w, min.x), x2 + dx));
+        if (handle.indexOf('n') >= 0) y1 = Math.max(0, Math.min(y2 - Math.min(start.h, min.y), y1 + dy));
+        if (handle.indexOf('s') >= 0) y2 = Math.min(item.pageHeight, Math.max(y1 + Math.min(start.h, min.y), y2 + dy));
+        return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
     }
 
     function syncOverlay(item) {
@@ -614,7 +607,7 @@
             return;
         }
         var cand = candidates[activeIndex];
-        if (cand.file !== item.fileName || (cand.page || 1) !== item.page || !cand.crop) {
+        if (item.loading || cand.file !== item.fileName || (cand.page || 1) !== item.page || !cand.crop) {
             item.overlayEl.style.display = 'none';
             return;
         }
@@ -622,8 +615,9 @@
         item.overlayEl.style.display = '';
         item.cropBoxEl.style.left = pos.left + 'px';
         item.cropBoxEl.style.top = pos.top + 'px';
-        item.cropBoxEl.style.width = Math.max(4, pos.w) + 'px';
-        item.cropBoxEl.style.height = Math.max(4, pos.h) + 'px';
+        item.cropBoxEl.style.width = pos.w + 'px';
+        item.cropBoxEl.style.height = pos.h + 'px';
+        item.cropBoxEl.classList.toggle('is-small', Math.min(pos.w, pos.h) < 24);
     }
 
     function syncActiveOverlay() {
@@ -644,31 +638,40 @@
         var item = cropDrag.item;
         if (!cand || !item) return;
         var d = clientDeltaToPdf(item, e.clientX - cropDrag.startX, e.clientY - cropDrag.startY);
-        cand.crop = clampCrop(applyHandle(cropDrag.startBox, cropDrag.handle, d.x, d.y), item);
+        cand.crop = clampCrop(applyHandle(cropDrag.startBox, cropDrag.handle, d.x, d.y, item), item);
         syncOverlay(item);
+        if (!cropDrag.frame) cropDrag.frame = requestAnimationFrame(function () {
+            if (cropDrag) cropDrag.frame = null;
+            updateCropButtons();
+        });
     }
 
     function endCropDrag(e) {
         if (!cropDrag) return;
+        if (e && e.pointerId !== cropDrag.id) return;
+        if (cropDrag.frame) cancelAnimationFrame(cropDrag.frame);
         if (e && cropDrag.item && cropDrag.item.cropBoxEl && e.pointerId != null) {
             try { cropDrag.item.cropBoxEl.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
         }
         cropDrag = null;
         document.body.classList.remove('is-cropping');
+        updateCropButtons();
     }
 
     function bindCropPointer(item) {
         var box = item.cropBoxEl;
         box.addEventListener('pointerdown', function (e) {
-            if (activeIndex == null) return;
+            if (activeIndex == null || cropDrag || item.loading || !e.isPrimary || e.button !== 0) return;
             var cand = candidates[activeIndex];
             if (!cand || !cand.crop) return;
             e.preventDefault();
             e.stopPropagation();
+            if (!item.cropped) clearWheelZoom(item);
             var handle = e.target.getAttribute('data-handle') || 'move';
             box.setPointerCapture(e.pointerId);
             document.body.classList.add('is-cropping');
             cropDrag = {
+                id: e.pointerId,
                 item: item,
                 handle: handle,
                 startX: e.clientX,
@@ -677,11 +680,12 @@
             };
         });
         box.addEventListener('pointermove', function (e) {
-            if (!cropDrag || cropDrag.item !== item) return;
+            if (!cropDrag || cropDrag.item !== item || cropDrag.id !== e.pointerId) return;
             onCropMove(e);
         });
         box.addEventListener('pointerup', endCropDrag);
         box.addEventListener('pointercancel', endCropDrag);
+        box.addEventListener('lostpointercapture', endCropDrag);
     }
 
     function createOverlay(item) {
@@ -704,11 +708,11 @@
         bindCropPointer(item);
     }
 
-    async function paintPreviewPage(item, pageNum) {
+    async function paintPreviewPage(item, pageNum, token) {
         var pdf = await getPdf(item.file);
         var page = await pdf.getPage(pageNum);
         var base = page.getViewport({ scale: 1 });
-        var previewScale = Math.min(2.2, Math.max(0.8, 1400 / base.width));
+        var previewScale = Math.min(2.2, 1800 / Math.max(base.width, base.height));
         var viewport = page.getViewport({ scale: previewScale });
         var canvas = document.createElement('canvas');
         canvas.width = Math.ceil(viewport.width);
@@ -718,6 +722,7 @@
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         await page.render({ canvasContext: ctx, viewport: viewport }).promise;
+        if (token != null && token !== focusSeq) return;
 
         var pageImage = null;
         try {
@@ -746,7 +751,6 @@
         item.zoomEl.appendChild(canvas);
         resetZoom(item);
         if (!item.overlayEl) createOverlay(item);
-        else item.viewportEl.appendChild(item.overlayEl);
 
         var scale = previewScale / (item.extractScale || 1);
         drawHighlights(canvas, pendingOnPage(item.fileName, pageNum), scale);
@@ -784,8 +788,6 @@
             pageHeight: 0,
             zoomed: false,
             wheelTimer: null,
-            wheelAnchor: null,
-            wheelFrac: null,
             pendingView: null,
             wheelBound: false
         };
@@ -814,57 +816,85 @@
         });
     }
 
+    function selectionText(cand) {
+        return FloorplanScanner.textsInCrop(lastItems, cand.crop, cand.file, cand.page || 1);
+    }
+
     function updateCropButtons() {
         var has = activeIndex != null && !!candidates[activeIndex];
+        var cand = has && candidates[activeIndex];
+        var item = has && findPreviewItem(cand.file);
+        var loading = item && item.loading;
+        var text = has && !loading ? selectionText(cand) : '';
+        $('previewTarget').textContent = has ? 'Osuma ' + (activeIndex + 1) + ' / ' + candidates.length + ' · ' + cand.query : 'Esikatselu';
+        $('cropText').textContent = loading ? 'Kohdistetaan…' : (text || (has ? 'Ei tekstiä' : '–'));
+        $('previewFocusBtn').disabled = !has || !!loading;
+        $('previewResetBtn').disabled = !!loading;
+        $('cropRestoreBtn').disabled = !has || !!loading;
         var accept = $('cropAcceptBtn');
         var skip = $('cropSkipBtn');
         var prev = $('cropPrevBtn');
-        if (accept) accept.disabled = !has;
-        if (skip) skip.disabled = !has;
+        if (accept) accept.disabled = !text;
+        if (skip) skip.disabled = !has || !!loading;
         if (prev) prev.disabled = !has || activeIndex <= 0;
     }
 
     function showOverview() {
         if (!lastPreview) return;
+        focusSeq++;
+        endCropDrag();
         lastPreview.forEach(function (item) {
+            item.loading = false;
             restoreOverview(item);
             redrawHighlights(item);
         });
+        updateCropButtons();
         requestAnimationFrame(syncActiveOverlay);
     }
 
     async function focusHit(index) {
         if (index < 0 || index >= candidates.length) return;
 
+        endCropDrag();
+        hideOverlays();
         activeIndex = index;
         updateSelectedRow();
-        updateCropButtons();
 
         var hit = candidates[index];
         var item = findPreviewItem(hit.file);
         if (!item) return;
+        item.loading = true;
+        updateCropButtons();
 
         var token = ++focusSeq;
         var pageNum = hit.page || 1;
 
         if (lastPreview) {
             lastPreview.forEach(function (other) {
-                if (other !== item) restoreOverview(other);
+                if (other !== item) {
+                    other.loading = false;
+                    restoreOverview(other);
+                }
             });
         }
 
-        if (item.cropped) restoreOverview(item);
+        clearWheelZoom(item);
 
         if (item.page !== pageNum || !item.pageImage) {
-            await paintPreviewPage(item, pageNum);
+            try {
+                await paintPreviewPage(item, pageNum, token);
+            } catch (err) {
+                if (token !== focusSeq) return;
+                item.loading = false;
+                updateCropButtons();
+                $('cropAcceptBtn').disabled = true;
+                showError('Esikatselua ei voitu avata: ' + err.message);
+                return;
+            }
             if (token !== focusSeq) return;
         } else {
             redrawHighlights(item);
         }
-
-        var previewCard = $('scanPdfPreview');
-        if (previewCard) previewCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        if (item.wrap) item.wrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
         await nextFrame();
         if (token !== focusSeq) return;
@@ -873,7 +903,7 @@
             await nextFrame();
             if (token !== focusSeq) return;
         }
-        var box = hit.bbox || hit.crop;
+        var box = hit.crop || hit.bbox;
         if (box) {
             var sharp = await paintZoomedCrop(item, box, token);
             if (token !== focusSeq) return;
@@ -885,9 +915,11 @@
             }
             if (!sharp) restoreOverview(item);
         }
-        await nextFrame();
-        if (token !== focusSeq) return;
+        item.loading = false;
         syncActiveOverlay();
+        updateCropButtons();
+        item.wrap.scrollIntoView({ block: 'nearest' });
+        $('scanPdfPreview').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
     function nextPending(from) {
@@ -905,10 +937,8 @@
         if (activeIndex == null || !candidates[activeIndex]) return;
         var cand = candidates[activeIndex];
         var crop = cand.crop || cand.bbox;
-        var text = window.FloorplanScanner && FloorplanScanner.textsInCrop
-            ? FloorplanScanner.textsInCrop(lastItems, crop, cand.file, cand.page || 1)
-            : '';
-        if (!text) text = cand.query || '';
+        var text = selectionText(cand);
+        if (!text) return;
         cand.status = 'accepted';
         cand.full = text;
         cand.crop = copyBBox(crop);
@@ -1245,6 +1275,15 @@
         });
         var resetBtn = $('previewResetBtn');
         if (resetBtn) resetBtn.addEventListener('click', showOverview);
+        $('previewFocusBtn').addEventListener('click', function () {
+            if (activeIndex != null) focusHit(activeIndex);
+        });
+        $('cropRestoreBtn').addEventListener('click', function () {
+            var cand = candidates[activeIndex];
+            if (!cand) return;
+            cand.crop = copyBBox(cand.bbox);
+            focusHit(activeIndex);
+        });
         var acceptBtn = $('cropAcceptBtn');
         if (acceptBtn) acceptBtn.addEventListener('click', acceptCrop);
         var skipBtn = $('cropSkipBtn');
@@ -1252,7 +1291,23 @@
         var prevBtn = $('cropPrevBtn');
         if (prevBtn) prevBtn.addEventListener('click', prevCrop);
         window.addEventListener('resize', function () {
-            requestAnimationFrame(syncActiveOverlay);
+            if (!lastPreview) return;
+            lastPreview.forEach(function (item) {
+                if (item.loading) return;
+                if (!item.cropped) {
+                    clearWheelZoom(item);
+                    syncOverlay(item);
+                    return;
+                }
+                var size = measureZoomViewport(item);
+                if (!size.vw) return;
+                var view = copyView(item.focusView);
+                var width = view.worldH * size.vw / size.vh;
+                view.left += (view.worldW - width) / 2;
+                view.worldW = width;
+                item.viewportEl.style.height = size.vh + 'px';
+                scheduleZoomRender(item, view);
+            });
         });
         var fileList = $('scannerFileList');
         if (fileList && !fileList.dataset.bound) {

@@ -9,7 +9,6 @@
     'use strict';
 
     var MIN_TEXT_CHARS = 25;
-    var SEED_PAD = 2;
 
     function transform(m1, m2) {
         return [
@@ -55,6 +54,7 @@
         var scale = (viewport && viewport.scale) || 1;
         var pageNum = page || 1;
         var fileName = file || '';
+        var ctx;
 
         for (var i = 0; i < list.length; i++) {
             var it = list[i];
@@ -74,23 +74,38 @@
             var ay = (tx[1] / advLen) * wpx;
             var hx = hlen ? tx[2] : -(tx[1] / advLen) * hpx;
             var hy = hlen ? tx[3] : (tx[0] / advLen) * hpx;
-            var xs = [ox, ox + ax, ox + hx, ox + ax + hx];
-            var ys = [oy, oy + ay, oy + hy, oy + ay + hy];
-            var minX = Math.min(xs[0], xs[1], xs[2], xs[3]);
-            var maxX = Math.max(xs[0], xs[1], xs[2], xs[3]);
-            var minY = Math.min(ys[0], ys[1], ys[2], ys[3]);
-            var maxY = Math.max(ys[0], ys[1], ys[2], ys[3]);
-
-            items.push({
-                text: s,
-                x: minX,
-                y: minY,
-                w: maxX - minX,
-                h: maxY - minY,
-                vertical: vertical,
-                page: pageNum,
-                file: fileName
-            });
+            // PDF.js gives a baseline and the advance of the entire run.
+            // Measure relative word positions, keeping the PDF's actual scale and rotation.
+            var style = (textContent.styles || {})[it.fontName] || {};
+            var ascent = style.ascent || (style.descent ? 1 + style.descent : 0.82);
+            var descent = style.descent || Math.min(0, ascent - 1);
+            var measure = /\s/.test(s) && typeof document !== 'undefined';
+            if (measure) {
+                if (!ctx) ctx = document.createElement('canvas').getContext('2d');
+                ctx.font = '100px ' + (style.fontFamily || 'sans-serif');
+            }
+            var total = measure && ctx.measureText(s).width;
+            var words = /\S+/g;
+            var word;
+            while ((word = words.exec(s))) {
+                var start = total ? ctx.measureText(s.slice(0, word.index)).width / total : word.index / s.length;
+                var end = total ? ctx.measureText(s.slice(0, words.lastIndex)).width / total : words.lastIndex / s.length;
+                if (it.dir === 'rtl') {
+                    var oldStart = start;
+                    start = 1 - end;
+                    end = 1 - oldStart;
+                }
+                items.push({
+                    text: word[0],
+                    x: ox + Math.min(ax * start, ax * end) + Math.min(hx * descent, hx * ascent),
+                    y: oy + Math.min(ay * start, ay * end) + Math.min(hy * descent, hy * ascent),
+                    w: Math.abs(ax * (end - start)) + Math.abs(hx * (ascent - descent)),
+                    h: Math.abs(ay * (end - start)) + Math.abs(hy * (ascent - descent)),
+                    vertical: vertical,
+                    page: pageNum,
+                    file: fileName
+                });
+            }
         }
         return items;
     }
@@ -161,12 +176,12 @@
     }
 
     function padBBox(it) {
-        var pad = SEED_PAD;
+        var pad = Math.min(2, Math.max(0.25, Math.min(it.w, it.h) * 0.12));
         return {
             x: it.x - pad,
             y: it.y - pad,
-            w: Math.max(8, it.w + pad * 2),
-            h: Math.max(8, it.h + pad * 2)
+            w: it.w + pad * 2,
+            h: it.h + pad * 2
         };
     }
 
@@ -175,20 +190,15 @@
         return { x: box.x, y: box.y, w: box.w, h: box.h };
     }
 
-    function boxesNear(a, b, tol) {
-        if (!a || !b) return false;
-        var pad = tol || 6;
-        return a.x < b.x + b.w + pad && b.x < a.x + a.w + pad &&
-            a.y < b.y + b.h + pad && b.y < a.y + a.h + pad;
-    }
-
     function collapseByLocation(hits) {
         var kept = [];
         (hits || []).forEach(function (hit) {
             var dup = kept.some(function (other) {
                 if ((hit.file || '') !== (other.file || '')) return false;
                 if ((hit.page || 1) !== (other.page || 1)) return false;
-                return boxesNear(hit.bbox, other.bbox, 2);
+                var a = hit.bbox, b = other.bbox;
+                return Math.abs(a.x - b.x) < Math.min(a.w, b.w) * 0.25 &&
+                    Math.abs(a.y - b.y) < Math.min(a.h, b.h) * 0.25;
             });
             if (!dup) kept.push(hit);
         });
@@ -240,7 +250,7 @@
             list.forEach(function (seed) {
                 if (sizeTokens.length) {
                     if (!containsSizeQuery(seed.text, matchToken)) return;
-                } else if (!textMatchesQuery(seed.text, q)) {
+                } else if (!textMatchesQuery(seed.text, matchToken)) {
                     return;
                 }
                 if (extraTokens.length && sizeTokens.length) {
